@@ -98,7 +98,9 @@ BUY_RETRY_COOLDOWN_SLOTS: int = 15
 # Parameter EXIT posisi terbuka (jual seluruh token pada pemicu pertama).
 # TP +25% menangkap distribusi >= 1,2x (53%) ke >= 1,5x (39%) dan >= 2x (23%)
 # jauh di atas biaya round-trip (~3-5%). Trailing -10% mengunci profit
-# runner yang berbalik. SL -15% membatasi rugi bila masuk di atas floor.
+# runner yang berbalik. SL -10% membatasi rugi bila masuk di atas floor
+# (dikalibrasi ulang dari -15% di varian B: SL lebih ketat memotong
+# pecundang lebih awal di dev).
 # MAX_HOLD 1.400 slot (~5 menit): ~51 koin/jam berarti 1 koin baru tiap
 # ~330 slot; batas ~4,2x interval kedatangan agar 5 slot tidak tersandera.
 TAKE_PROFIT_RATIO: float = 1.25
@@ -739,10 +741,13 @@ class TradingEngine:
         # ------------------------------------------------------------------
         # PRIORITAS 3: GUARDRAIL PROBE (hanya bila pace < target 20+ koin)
         # ------------------------------------------------------------------
-        elapsed = max(0, current_slot - (self.first_slot or current_slot))
+        elapsed = max(0, current_slot - (self.first_slot
+                                         if self.first_slot is not None
+                                         else current_slot))
         required = min(GUARDRAIL_TARGET_COINS,
                        elapsed // PACE_SLOTS_PER_COIN)
         if (elapsed >= PROBE_MIN_ELAPSED_SLOTS
+                and not risk_halted
                 and required - len(self.round_trips) >= PROBE_MIN_SHORTFALL
                 and self.active_probe is None
                 and committed < self.max_open_positions

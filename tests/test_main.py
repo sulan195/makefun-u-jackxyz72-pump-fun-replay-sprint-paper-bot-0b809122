@@ -337,6 +337,23 @@ class BotTestCase(unittest.TestCase):
         b1 = batch(1, 63000, [], marks=[mark(MINT_C, 63000)])
         self.assertEqual(self.step(b1), [])
 
+    def test_probe_blocked_by_circuit_breaker(self):
+        # Luna review HIGH: circuit breaker drawdown 35% memblokir
+        # pyramid & entry, tetapi probe tidak dijaga — probe 0,02 SOL
+        # masih bisa membeli saat drawdown sudah 37,5%. Sesudah perbaikan,
+        # probe ikut diblokir.
+        main._ENGINE.peak_equity = 16 * SOL  # equity 10 SOL -> DD 37,5%
+        b0 = batch(0, 1000, [])
+        self.assertEqual(self.step(b0), [])
+        b1 = batch(1, 63000, [
+            create_event(MINT_A, 62900, CREATOR_A),
+            trade_event(MINT_A, 62910, True, BUYER_1, 100_000_000, 31),
+            trade_event(MINT_A, 62920, True, BUYER_2, 100_000_000, 31),
+            trade_event(MINT_A, 62960, True, BUYER_3, 150_000_000, 32),
+            trade_event(MINT_A, 62970, True, BUYER_4, 150_000_000, 33),
+        ])
+        self.assertEqual(self.step(b1), [])
+
     def test_no_duplicate_buy_while_pending(self):
         orders = self.accelerating_tape()
         self.assertEqual(len(orders), 1)
