@@ -2,17 +2,23 @@
 
 Strategi hibrida deterministik, diprioritaskan per batch:
   1. EXIT dulu: jual seluruh posisi pada pemicu pertama (take-profit +25%,
-     trailing stop -10% dari harga tertinggi posisi, stop-loss -15% vs
+     trailing stop -10% dari harga tertinggi posisi, stop-loss -10% vs
      rata-rata beli, max hold 1.400 slot, atau kreator koin menjual).
-  2. PYRAMID: tambah +0,05 SOL pada runner (harga naik + net inflow baru
-     sesudah buy terakhir) sampai total posisi 0,20 SOL.
-  3. GUARDRAIL PROBE: bila pace distinct round-trip tertinggal dari jadwal
-     (target 22 koin atas wajib 20), beli 0,02 SOL pada kurva paling likuid
-     yang belum dimiliki, jual pada batch berikutnya.
+  2. PYRAMID: tambah +0,05 SOL pada runner yang posisinya sudah untung
+     >= 2% (harga naik + net inflow baru sesudah buy terakhir) sampai
+     total posisi 0,20 SOL.
+  3. GUARDRAIL PROBE: bila pace distinct round-trip tertinggal >= 2 koin
+     dari jadwal (target 22 koin atas wajib 20), beli 0,02 SOL pada
+     kandidat entry TERBAIK menurut filter yang sama dengan entry
+     (bukan kurva paling likuid apa pun — probe buta pada koin mati
+     adalah kebocoran terbesar di dev: -0,059 SOL dari 9 probe);
+     probe menunggang aturan exit yang sama seperti posisi biasa
+     (tanpa pyramid), bukan dijual paksa batch berikutnya.
   4. ENTRY confirmed-momentum: koin berumur >= 60 slot dengan net inflow
      jendela 180 slot yang berakselerasi (paruh baru > paruh lama), >= 3
      pembeli berbeda non-kreator, harga dekat high jendela & ATH, dan
-     <= 5x harga create.
+     <= 2,5x harga create (dipotong dari 5x: beli di puncak pompa yang
+     sudah dingin adalah sumber kerugian terbesar kedua di dev).
 
 Kalibrasi dari data dev src-calib (1.222 koin, 128.058 event): median peak
 1,237x; >= 1,2x 53% koin, >= 1,5x 39%, >= 2x 23%; harga TIDAK PERNAH di bawah
@@ -79,7 +85,7 @@ MIN_ENTRY_NET_INFLOW_LAMPORTS: int = 300_000_000  # 0,30 SOL
 MIN_DISTINCT_BUYERS: int = 3
 NEAR_HIGH_MIN_RATIO: float = 0.96
 NEAR_ATH_MIN_RATIO: float = 0.90
-MAX_ENTRY_MULTIPLE_FROM_CREATE: float = 5.0
+MAX_ENTRY_MULTIPLE_FROM_CREATE: float = 2.5
 
 # Pembatas percobaan order gagal agar tidak membakar tx fee berulang.
 MAX_INITIAL_BUY_ATTEMPTS: int = 2
@@ -93,7 +99,7 @@ BUY_RETRY_COOLDOWN_SLOTS: int = 15
 # ~330 slot; batas ~4,2x interval kedatangan agar 5 slot tidak tersandera.
 TAKE_PROFIT_RATIO: float = 1.25
 TRAILING_STOP_RATIO: float = 0.90
-STOP_LOSS_RATIO: float = 0.85
+STOP_LOSS_RATIO: float = 0.90
 MAX_HOLD_SLOTS: int = 1_400
 
 # Parameter GUARDRAIL PROBE & proteksi drawdown. Wajib >= 20 koin berbeda
@@ -108,9 +114,10 @@ GUARDRAIL_TARGET_COINS: int = 22
 GUARDRAIL_PACE_HORIZON_SLOTS: int = 340_000
 PACE_SLOTS_PER_COIN: int = GUARDRAIL_PACE_HORIZON_SLOTS // GUARDRAIL_TARGET_COINS
 PROBE_BUY_LAMPORTS: int = 20_000_000              # 0,02 SOL
-MIN_PROBE_CAP_LAMPORTS: int = 15_000_000          # 0,015 SOL
+# Probe hanya bila pace tertinggal >= 2 koin dari jadwal: probe adalah
+# entri kecil berkualitas, bukan tambalan tiap keterlambatan 1 koin.
+PROBE_MIN_SHORTFALL: int = 2
 QUALIFYING_ROUND_TRIP_LAMPORTS: int = 12_000_000  # 0,012 SOL
-PROBE_MAX_NEG_INFLOW_LAMPORTS: int = -500_000_000
 MAX_DRAWDOWN_CIRCUIT_BREAKER: float = 0.35
 
 
@@ -451,9 +458,8 @@ class TradingEngine:
 
     def _should_exit(self, coin: CoinState, spot: float,
                      current_slot: int) -> bool:
-        # Probe: jual seluruh posisi pada batch berikutnya sesudah fill.
-        if coin.is_probe:
-            return True
+        # Probe menunggang aturan exit yang sama seperti posisi biasa
+        # (dulu: dijual paksa batch berikutnya — kebocoran terbesar di dev).
         # Kreator jual atau exit tertunda dari batch sebelumnya.
         if coin.creator_sold or coin.force_exit:
             return True
@@ -493,8 +499,13 @@ class TradingEngine:
             return False
         if spot <= 0.0 or coin.last_buy_price <= 0.0:
             return False
-        # Hanya tambah bila harga naik dari harga beli terakhir.
+        # Hanya tambah bila harga naik dari harga beli terakhir DAN posisi
+        # sudah untung >= 2% vs rata-rata beli (pyramid pada posisi rugi
+        # memperbesar kerugian: koin terburuk dev -0,134 SOL).
         if spot < coin.last_buy_price:
+            return False
+        if (coin.avg_buy_price > 0.0
+                and spot < coin.avg_buy_price * 1.02):
             return False
         # Net inflow jendela harus positif DAN ada inflow baru sesudah buy terakhir.
         if self._window_net_inflow(coin, current_slot) <= 0:
@@ -589,46 +600,32 @@ class TradingEngine:
     def _select_probe(self, state, current_slot: int,
                       pending_buys: dict, pending_sells: dict,
                       ordered: dict) -> tuple | None:
-        """Pilih kurva paling likuid untuk probe guardrail; None bila tak ada."""
-        best_key: tuple | None = None
-        best_mint = ""
-        best_amount = 0
-        for mint, curve in state.curves.items():
-            if curve.complete:
-                continue
+        """Pilih kandidat entry TERBAIK (filter _score_entry yang sama dengan
+        entry biasa) untuk probe guardrail; None bila tak ada. Probe buta
+        pada kurva paling likuid membeli koin mati dan merugi -0,059 SOL
+        di dev — probe harus lolos filter kualitas yang sama."""
+        best: tuple | None = None
+        for mint in list(self.hot.keys()):
             if (mint in self.round_trips or mint in self.probed
                     or mint in self.held or mint in pending_buys
                     or mint in pending_sells or mint in ordered):
                 continue
             coin = self.coins.get(mint)
-            if coin is not None and (coin.is_complete or coin.creator_sold):
+            if coin is None:
                 continue
-            if (curve.virtual_token_reserves <= 0
-                    or curve.virtual_quote_reserves <= 0
-                    or curve.real_quote_reserves <= 0):
+            score = self._score_entry(coin, state, current_slot)
+            if score is None:
                 continue
-            max_buy = state.max_buy_lamports(mint)
-            if max_buy < MIN_PROBE_CAP_LAMPORTS:
-                continue
-            recent_net = (self._window_net_inflow(coin, current_slot)
-                          if coin is not None else 0)
-            if (max_buy >= PROBE_BUY_LAMPORTS
-                    and recent_net >= PROBE_MAX_NEG_INFLOW_LAMPORTS):
-                tier = 2
-                amount = PROBE_BUY_LAMPORTS
-            elif recent_net >= PROBE_MAX_NEG_INFLOW_LAMPORTS:
-                tier = 1
-                amount = min(PROBE_BUY_LAMPORTS, max_buy)
-            else:
-                continue
-            key = (tier, curve.real_quote_reserves, mint)
-            if best_key is None or key > best_key:
-                best_key = key
-                best_mint = mint
-                best_amount = amount
-        if best_key is None or best_amount < MIN_ORDER_LAMPORTS:
+            if best is None or score > best[0]:
+                best = (score, mint)
+        if best is None:
             return None
-        return best_mint, best_amount
+        probe_mint = best[1]
+        amount = min(PROBE_BUY_LAMPORTS,
+                     state.max_buy_lamports(probe_mint))
+        if amount < MIN_ORDER_LAMPORTS:
+            return None
+        return probe_mint, amount
 
 
     def on_batch(self, state, batch: dict) -> list:
@@ -738,7 +735,7 @@ class TradingEngine:
         elapsed = max(0, current_slot - (self.first_slot or current_slot))
         required = min(GUARDRAIL_TARGET_COINS,
                        elapsed // PACE_SLOTS_PER_COIN)
-        if (len(self.round_trips) < required
+        if (required - len(self.round_trips) >= PROBE_MIN_SHORTFALL
                 and self.active_probe is None
                 and committed < self.max_open_positions
                 and len(orders) < self.max_orders_per_batch):

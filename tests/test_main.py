@@ -296,25 +296,46 @@ class BotTestCase(unittest.TestCase):
         ])
         self.assertEqual(self.step(b1), [])
 
-    def test_probe_fires_when_pace_lags_and_sells_next_batch(self):
-        # Kurva likuid tanpa trade (via marks) + slot berjalan 15.454+.
-        b0 = batch(0, 1000, [], marks=[mark(MINT_C, 1000)])
+    def test_probe_picks_scored_candidate_and_rides_exit_rules(self):
+        # Pace tertinggal 2 koin (elapsed 31.000 slot, required 2) dan
+        # MINT_A lolos filter entry (tape mengakselerasi, 4 pembeli):
+        # probe membeli 0,02 SOL pada kandidat itu — BUKAN pada koin mati.
+        b0 = batch(0, 1000, [])
         self.assertEqual(self.step(b0), [])
-        b1 = batch(1, 1000 + 15454, [], marks=[mark(MINT_C, 1000 + 15454)])
+        b1 = batch(1, 32000, [
+            create_event(MINT_A, 31900, CREATOR_A),
+            trade_event(MINT_A, 31910, True, BUYER_1, 50_000_000, 31),
+            trade_event(MINT_A, 31920, True, BUYER_2, 50_000_000, 31),
+            trade_event(MINT_A, 31960, True, BUYER_3, 120_000_000, 32),
+            trade_event(MINT_A, 31970, True, BUYER_4, 120_000_000, 33),
+        ])
         orders = self.step(b1)
         self.assertEqual(len(orders), 1)
         self.assertEqual(orders[0]["side"], "buy")
-        self.assertEqual(orders[0]["mint"], MINT_C)
+        self.assertEqual(orders[0]["mint"], MINT_A)
         self.assertEqual(orders[0]["quote_lamports"], 20_000_000)
-        # Fill probe -> jual seluruhnya pada batch berikutnya.
-        b2 = batch(2, 1000 + 15454 + 2, [], marks=[mark(MINT_C, 1000 + 15456)],
+        # Fill probe -> harga datar: TIDAK dijual paksa batch berikutnya.
+        b2 = batch(2, 32002, [], marks=[mark(MINT_A, 32002, 33)],
                    cash=10 * SOL - 20_000_000 - 105_000,
-                   positions=[{"mint": MINT_C, "token_amount": "658333",
+                   positions=[{"mint": MINT_A, "token_amount": "606060",
                                "cost_lamports": "20000000"}])
-        orders2 = self.step(b2)
-        self.assertEqual(len(orders2), 1)
-        self.assertEqual(orders2[0]["side"], "sell")
-        self.assertEqual(orders2[0]["token_amount"], 658333)
+        self.assertEqual(self.step(b2), [])
+        # Harga jatuh ke 29 (<= SL 33 x 0,90 = 29,7) -> probe keluar ikut aturan.
+        b3 = batch(3, 32010, [], marks=[mark(MINT_A, 32010, 29)],
+                   cash=10 * SOL - 20_000_000 - 105_000,
+                   positions=[{"mint": MINT_A, "token_amount": "606060",
+                               "cost_lamports": "20000000"}])
+        orders3 = self.step(b3)
+        self.assertEqual(len(orders3), 1)
+        self.assertEqual(orders3[0]["side"], "sell")
+
+    def test_probe_ignores_dead_coin(self):
+        # Kurva likuid tanpa trade (hanya marks) + pace tertinggal 2 koin:
+        # tidak ada kandidat yang lolos filter entry -> tidak ada probe.
+        b0 = batch(0, 1000, [])
+        self.assertEqual(self.step(b0), [])
+        b1 = batch(1, 32000, [], marks=[mark(MINT_C, 32000)])
+        self.assertEqual(self.step(b1), [])
 
     def test_no_duplicate_buy_while_pending(self):
         orders = self.accelerating_tape()
