@@ -129,14 +129,14 @@ class BotTestCase(unittest.TestCase):
         """Feed create + accelerating tape; return orders of the entry batch."""
         b0 = batch(0, 1060, [
             create_event(MINT_A, 1000, CREATOR_A),
-            trade_event(MINT_A, 1010, True, BUYER_1, 50_000_000),
-            trade_event(MINT_A, 1020, True, BUYER_2, 50_000_000),
+            trade_event(MINT_A, 1010, True, BUYER_1, 100_000_000),
+            trade_event(MINT_A, 1020, True, BUYER_2, 100_000_000),
         ])
         self.assertEqual(self.step(b0), [])
         b1 = batch(1, 1180, [
-            trade_event(MINT_A, 1100, True, BUYER_3, 100_000_000, 31),
-            trade_event(MINT_A, 1130, True, BUYER_4, 120_000_000, 32),
-            trade_event(MINT_A, 1170, True, BUYER_5, 80_000_000, 33),
+            trade_event(MINT_A, 1100, True, BUYER_3, 150_000_000, 31),
+            trade_event(MINT_A, 1130, True, BUYER_4, 150_000_000, 32),
+            trade_event(MINT_A, 1170, True, BUYER_5, 100_000_000, 33),
         ])
         return self.step(b1)
 
@@ -146,7 +146,7 @@ class BotTestCase(unittest.TestCase):
         self.assertEqual(len(orders), 1)
         self.assertEqual(orders[0]["side"], "buy")
         self.assertEqual(orders[0]["mint"], MINT_A)
-        self.assertEqual(orders[0]["quote_lamports"], 50_000_000)
+        self.assertEqual(orders[0]["quote_lamports"], 30_000_000)
         self.assertEqual(orders[0]["max_slippage_bps"], 500)
         # Fill observed: 50M lamports -> ~1.645.833 token pada harga ~30.
         fill_batch = batch(2, 1182, [], cash=10 * SOL - 50_000_000 - 105_000,
@@ -160,32 +160,32 @@ class BotTestCase(unittest.TestCase):
         self.assertEqual(len(orders), 1)
         self.assertEqual(orders[0]["side"], "buy")
         self.assertEqual(orders[0]["mint"], MINT_A)
-        self.assertEqual(orders[0]["quote_lamports"], 50_000_000)
+        self.assertEqual(orders[0]["quote_lamports"], 30_000_000)
 
     def test_no_entry_on_decelerating_tape(self):
         b0 = batch(0, 1060, [
             create_event(MINT_A, 1000, CREATOR_A),
-            trade_event(MINT_A, 1010, True, BUYER_1, 200_000_000),
-            trade_event(MINT_A, 1020, True, BUYER_2, 150_000_000),
+            trade_event(MINT_A, 1010, True, BUYER_1, 250_000_000),
+            trade_event(MINT_A, 1020, True, BUYER_2, 200_000_000),
         ])
         self.assertEqual(self.step(b0), [])
-        # Paruh baru hanya 0,05 SOL < paruh lama 0,35 SOL -> tidak ada entry.
+        # Paruh baru hanya 0,06 SOL < paruh lama 0,45 SOL -> tidak ada entry.
         b1 = batch(1, 1180, [
-            trade_event(MINT_A, 1150, True, BUYER_3, 50_000_000, 31),
+            trade_event(MINT_A, 1150, True, BUYER_3, 60_000_000, 31),
         ])
         self.assertEqual(self.step(b1), [])
 
-    def test_no_entry_with_fewer_than_three_buyers(self):
+    def test_no_entry_with_fewer_than_four_buyers(self):
         b0 = batch(0, 1060, [
             create_event(MINT_A, 1000, CREATOR_A),
-            trade_event(MINT_A, 1010, True, BUYER_1, 50_000_000),
-            trade_event(MINT_A, 1020, True, BUYER_1, 50_000_000),
+            trade_event(MINT_A, 1010, True, BUYER_1, 150_000_000),
+            trade_event(MINT_A, 1020, True, BUYER_1, 150_000_000),
         ])
         self.assertEqual(self.step(b0), [])
         b1 = batch(1, 1180, [
-            trade_event(MINT_A, 1100, True, BUYER_1, 100_000_000, 31),
-            trade_event(MINT_A, 1130, True, BUYER_2, 120_000_000, 32),
-            trade_event(MINT_A, 1170, True, BUYER_1, 80_000_000, 33),
+            trade_event(MINT_A, 1100, True, BUYER_1, 150_000_000, 31),
+            trade_event(MINT_A, 1130, True, BUYER_2, 150_000_000, 32),
+            trade_event(MINT_A, 1170, True, BUYER_1, 150_000_000, 33),
         ])
         # Hanya 2 pembeli berbeda -> tidak ada entry.
         self.assertEqual(self.step(b1), [])
@@ -193,9 +193,9 @@ class BotTestCase(unittest.TestCase):
     def test_no_entry_when_too_young(self):
         b0 = batch(0, 1030, [
             create_event(MINT_A, 1000, CREATOR_A),
-            trade_event(MINT_A, 1010, True, BUYER_1, 50_000_000),
-            trade_event(MINT_A, 1020, True, BUYER_2, 50_000_000),
-            trade_event(MINT_A, 1025, True, BUYER_3, 100_000_000, 31),
+            trade_event(MINT_A, 1010, True, BUYER_1, 150_000_000),
+            trade_event(MINT_A, 1020, True, BUYER_2, 150_000_000),
+            trade_event(MINT_A, 1025, True, BUYER_3, 150_000_000, 31),
         ])
         # Umur 30 slot < 60 -> tidak ada entry walau tape bagus.
         self.assertEqual(self.step(b0), [])
@@ -246,7 +246,7 @@ class BotTestCase(unittest.TestCase):
 
     def test_stop_loss_exit(self):
         self.buy_and_fill()
-        # Harga jatuh ke 25 (<= avg 30,38 x 0,85 = 25,82) -> SL.
+        # Harga jatuh ke 25 (<= avg 30,38 x 0,90 = 27,34) -> SL.
         b = batch(3, 1200, [trade_event(MINT_A, 1195, False, BUYER_3, 10_000_000, 25)],
                   cash=10 * SOL - 50_000_000 - 105_000,
                   positions=[{"mint": MINT_A, "token_amount": "1645833",
@@ -292,22 +292,22 @@ class BotTestCase(unittest.TestCase):
         ])
         self.assertEqual(self.step(b0), [])
         b1 = batch(1, 1180, [
-            trade_event(MINT_B, 1170, True, BUYER_3, 300_000_000, 33),
+            trade_event(MINT_B, 1170, True, BUYER_3, 400_000_000, 33),
         ])
         self.assertEqual(self.step(b1), [])
 
     def test_probe_picks_scored_candidate_and_rides_exit_rules(self):
-        # Pace tertinggal 2 koin (elapsed 31.000 slot, required 2) dan
+        # Pace tertinggal 4 koin (elapsed 62.000 slot, required 4) dan
         # MINT_A lolos filter entry (tape mengakselerasi, 4 pembeli):
         # probe membeli 0,02 SOL pada kandidat itu — BUKAN pada koin mati.
         b0 = batch(0, 1000, [])
         self.assertEqual(self.step(b0), [])
-        b1 = batch(1, 32000, [
-            create_event(MINT_A, 31900, CREATOR_A),
-            trade_event(MINT_A, 31910, True, BUYER_1, 50_000_000, 31),
-            trade_event(MINT_A, 31920, True, BUYER_2, 50_000_000, 31),
-            trade_event(MINT_A, 31960, True, BUYER_3, 120_000_000, 32),
-            trade_event(MINT_A, 31970, True, BUYER_4, 120_000_000, 33),
+        b1 = batch(1, 63000, [
+            create_event(MINT_A, 62900, CREATOR_A),
+            trade_event(MINT_A, 62910, True, BUYER_1, 100_000_000, 31),
+            trade_event(MINT_A, 62920, True, BUYER_2, 100_000_000, 31),
+            trade_event(MINT_A, 62960, True, BUYER_3, 150_000_000, 32),
+            trade_event(MINT_A, 62970, True, BUYER_4, 150_000_000, 33),
         ])
         orders = self.step(b1)
         self.assertEqual(len(orders), 1)
@@ -315,13 +315,13 @@ class BotTestCase(unittest.TestCase):
         self.assertEqual(orders[0]["mint"], MINT_A)
         self.assertEqual(orders[0]["quote_lamports"], 20_000_000)
         # Fill probe -> harga datar: TIDAK dijual paksa batch berikutnya.
-        b2 = batch(2, 32002, [], marks=[mark(MINT_A, 32002, 33)],
+        b2 = batch(2, 63002, [], marks=[mark(MINT_A, 63002, 33)],
                    cash=10 * SOL - 20_000_000 - 105_000,
                    positions=[{"mint": MINT_A, "token_amount": "606060",
                                "cost_lamports": "20000000"}])
         self.assertEqual(self.step(b2), [])
         # Harga jatuh ke 29 (<= SL 33 x 0,90 = 29,7) -> probe keluar ikut aturan.
-        b3 = batch(3, 32010, [], marks=[mark(MINT_A, 32010, 29)],
+        b3 = batch(3, 63010, [], marks=[mark(MINT_A, 63010, 29)],
                    cash=10 * SOL - 20_000_000 - 105_000,
                    positions=[{"mint": MINT_A, "token_amount": "606060",
                                "cost_lamports": "20000000"}])
@@ -330,11 +330,11 @@ class BotTestCase(unittest.TestCase):
         self.assertEqual(orders3[0]["side"], "sell")
 
     def test_probe_ignores_dead_coin(self):
-        # Kurva likuid tanpa trade (hanya marks) + pace tertinggal 2 koin:
+        # Kurva likuid tanpa trade (hanya marks) + pace tertinggal 4 koin:
         # tidak ada kandidat yang lolos filter entry -> tidak ada probe.
         b0 = batch(0, 1000, [])
         self.assertEqual(self.step(b0), [])
-        b1 = batch(1, 32000, [], marks=[mark(MINT_C, 32000)])
+        b1 = batch(1, 63000, [], marks=[mark(MINT_C, 63000)])
         self.assertEqual(self.step(b1), [])
 
     def test_no_duplicate_buy_while_pending(self):
@@ -350,13 +350,13 @@ class BotTestCase(unittest.TestCase):
         script = [
             batch(0, 1060, [
                 create_event(MINT_A, 1000, CREATOR_A),
-                trade_event(MINT_A, 1010, True, BUYER_1, 50_000_000),
-                trade_event(MINT_A, 1020, True, BUYER_2, 50_000_000),
+                trade_event(MINT_A, 1010, True, BUYER_1, 100_000_000),
+                trade_event(MINT_A, 1020, True, BUYER_2, 100_000_000),
             ]),
             batch(1, 1180, [
-                trade_event(MINT_A, 1100, True, BUYER_3, 100_000_000, 31),
-                trade_event(MINT_A, 1130, True, BUYER_4, 120_000_000, 32),
-                trade_event(MINT_A, 1170, True, BUYER_5, 80_000_000, 33),
+                trade_event(MINT_A, 1100, True, BUYER_3, 150_000_000, 31),
+                trade_event(MINT_A, 1130, True, BUYER_4, 150_000_000, 32),
+                trade_event(MINT_A, 1170, True, BUYER_5, 100_000_000, 33),
             ]),
             batch(2, 1182, [], cash=10 * SOL - 50_000_000 - 105_000,
                   positions=[{"mint": MINT_A, "token_amount": "1645833",

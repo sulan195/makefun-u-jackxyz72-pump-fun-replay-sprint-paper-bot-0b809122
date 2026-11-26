@@ -14,8 +14,8 @@ The grader runs `python3 -P -s main.py` and streams NDJSON batches over stdin (`
 
 1. **Exit first** — probe fills, creator-sell, force-close, max-hold (1,400 slots), take-profit (+25%), trailing stop (−10% from the peak), stop-loss (−15%).
 2. **Pyramid** — +0.05 SOL (max 0.20 SOL per coin) when the price keeps rising on fresh post-buy inflow.
-3. **Guardrail probe** — 0.02 SOL on the best-scoring entry candidate when the round-trip pace lags the target by ≥ 2 coins (22 round trips over a 340,000-slot horizon), so the ≥20 distinct-mint guardrail is never left to chance. A probe rides the same exit rules as a normal position — it is a small quality entry, not a forced next-batch sale.
-4. **Confirmed-momentum entry** — 0.05 SOL when the curve is 60–5,600 slots old, its 180-slot tape is accelerating (net inflow ≥ 0.30 SOL, ≥ 3 distinct non-creator buyers), the price sits ≥ 96% of the window high and ≥ 90% of its all-time high, and ≤ 5× the create price.
+3. **Guardrail probe** — 0.02 SOL on the best-scoring entry candidate when the round-trip pace lags the target by ≥ 4 coins and the window has run ≥ 60,000 slots (22 round trips over a 340,000-slot horizon), so the ≥20 distinct-mint guardrail is never left to chance. A probe rides the same exit rules as a normal position — it is a small quality entry, not a forced next-batch sale.
+4. **Confirmed-momentum entry** — 0.03 SOL when the curve is 60–5,600 slots old, its 180-slot tape is accelerating (net inflow ≥ 0.45 SOL, ≥ 4 distinct non-creator buyers), the price sits ≥ 96% of the window high and ≥ 90% of its all-time high, and ≤ 2.5× the create price.
 
 Everything is deterministic: no clock, no environment reads, no unseeded randomness, dict insertion order only. Two runs on the same input produce byte-identical replies.
 

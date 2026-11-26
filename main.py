@@ -7,18 +7,20 @@ Strategi hibrida deterministik, diprioritaskan per batch:
   2. PYRAMID: tambah +0,05 SOL pada runner yang posisinya sudah untung
      >= 2% (harga naik + net inflow baru sesudah buy terakhir) sampai
      total posisi 0,20 SOL.
-  3. GUARDRAIL PROBE: bila pace distinct round-trip tertinggal >= 2 koin
-     dari jadwal (target 22 koin atas wajib 20), beli 0,02 SOL pada
-     kandidat entry TERBAIK menurut filter yang sama dengan entry
-     (bukan kurva paling likuid apa pun — probe buta pada koin mati
-     adalah kebocoran terbesar di dev: -0,059 SOL dari 9 probe);
-     probe menunggang aturan exit yang sama seperti posisi biasa
-     (tanpa pyramid), bukan dijual paksa batch berikutnya.
-  4. ENTRY confirmed-momentum: koin berumur >= 60 slot dengan net inflow
-     jendela 180 slot yang berakselerasi (paruh baru > paruh lama), >= 3
-     pembeli berbeda non-kreator, harga dekat high jendela & ATH, dan
-     <= 2,5x harga create (dipotong dari 5x: beli di puncak pompa yang
-     sudah dingin adalah sumber kerugian terbesar kedua di dev).
+  3. GUARDRAIL PROBE: bila pace distinct round-trip tertinggal >= 4 koin
+     dari jadwal DAN jendela sudah berjalan >= 60.000 slot (target 22
+     koin atas wajib 20), beli 0,02 SOL pada kandidat entry TERBAIK
+     menurut filter yang sama dengan entry (bukan kurva paling likuid
+     apa pun — probe buta pada koin mati adalah kebocoran terbesar di
+     dev: -0,059 SOL dari 9 probe); probe menunggang aturan exit yang
+     sama seperti posisi biasa (tanpa pyramid), bukan dijual paksa
+     batch berikutnya.
+  4. ENTRY confirmed-momentum (beli awal 0,03 SOL): koin berumur >= 60
+     slot dengan net inflow jendela 180 slot >= 0,45 SOL yang
+     berakselerasi (paruh baru > paruh lama), >= 4 pembeli berbeda
+     non-kreator, harga dekat high jendela & ATH, dan <= 2,5x harga
+     create (dipotong dari 5x: beli di puncak pompa yang sudah dingin
+     adalah sumber kerugian terbesar kedua di dev).
 
 Kalibrasi dari data dev src-calib (1.222 koin, 128.058 event): median peak
 1,237x; >= 1,2x 53% koin, >= 1,5x 39%, >= 2x 23%; harga TIDAK PERNAH di bawah
@@ -59,9 +61,11 @@ DEFAULT_MAX_ORDERS_PER_BATCH: int = 16
 # lamports guna membayar tx fee order sell/exit.
 MIN_CASH_RESERVE_LAMPORTS: int = 5_000_000
 
-# Ukuran posisi (modal 10 SOL). Beli awal 0,05 SOL membuat false start murah;
-# setiap posisi >= 0,01 SOL (ambang cap & guardrail otomatis terpenuhi).
-INITIAL_BUY_LAMPORTS: int = 50_000_000       # 0,05 SOL
+# Ukuran posisi (modal 10 SOL). Beli awal 0,03 SOL membuat false start murah
+# (pecundang tanpa pyramid hanya rugi ~0,004 SOL); pyramid +0,05 SOL pada
+# runner yang sudah untung menaikkan pemenang sampai total 0,20 SOL.
+# Setiap posisi >= 0,01 SOL (ambang cap & guardrail otomatis terpenuhi).
+INITIAL_BUY_LAMPORTS: int = 30_000_000       # 0,03 SOL
 MIN_ORDER_LAMPORTS: int = 10_000_000         # 0,01 SOL
 PYRAMID_ADD_LAMPORTS: int = 50_000_000       # 0,05 SOL
 MAX_POSITION_LAMPORTS: int = 200_000_000      # 0,20 SOL
@@ -81,8 +85,8 @@ MAX_IDLE_ENTRY_SLOTS: int = 45
 # mencegah ilusi wash-buy tunggal; harga >= 96% high jendela & >= 90% ATH
 # mencegah beli pantulan koin jatuh; maks 5,0x harga create (hanya 6,5%
 # koin mencapai >= 5x di src-calib; di atas itu jarak ke floor melebar).
-MIN_ENTRY_NET_INFLOW_LAMPORTS: int = 300_000_000  # 0,30 SOL
-MIN_DISTINCT_BUYERS: int = 3
+MIN_ENTRY_NET_INFLOW_LAMPORTS: int = 450_000_000  # 0,45 SOL
+MIN_DISTINCT_BUYERS: int = 4
 NEAR_HIGH_MIN_RATIO: float = 0.96
 NEAR_ATH_MIN_RATIO: float = 0.90
 MAX_ENTRY_MULTIPLE_FROM_CREATE: float = 2.5
@@ -114,9 +118,12 @@ GUARDRAIL_TARGET_COINS: int = 22
 GUARDRAIL_PACE_HORIZON_SLOTS: int = 340_000
 PACE_SLOTS_PER_COIN: int = GUARDRAIL_PACE_HORIZON_SLOTS // GUARDRAIL_TARGET_COINS
 PROBE_BUY_LAMPORTS: int = 20_000_000              # 0,02 SOL
-# Probe hanya bila pace tertinggal >= 2 koin dari jadwal: probe adalah
-# entri kecil berkualitas, bukan tambalan tiap keterlambatan 1 koin.
-PROBE_MIN_SHORTFALL: int = 2
+# Probe hanya bila pace tertinggal >= 4 koin DAN jendela sudah berjalan
+# >= 60.000 slot: di awal jendela pace memang tertinggal sementara
+# (entri belum sempat mengalir) dan probe di sana hanya membakar fee.
+# Probe adalah entri kecil berkualitas, bukan tambalan tiap keterlambatan.
+PROBE_MIN_SHORTFALL: int = 4
+PROBE_MIN_ELAPSED_SLOTS: int = 60_000
 QUALIFYING_ROUND_TRIP_LAMPORTS: int = 12_000_000  # 0,012 SOL
 MAX_DRAWDOWN_CIRCUIT_BREAKER: float = 0.35
 
@@ -735,7 +742,8 @@ class TradingEngine:
         elapsed = max(0, current_slot - (self.first_slot or current_slot))
         required = min(GUARDRAIL_TARGET_COINS,
                        elapsed // PACE_SLOTS_PER_COIN)
-        if (required - len(self.round_trips) >= PROBE_MIN_SHORTFALL
+        if (elapsed >= PROBE_MIN_ELAPSED_SLOTS
+                and required - len(self.round_trips) >= PROBE_MIN_SHORTFALL
                 and self.active_probe is None
                 and committed < self.max_open_positions
                 and len(orders) < self.max_orders_per_batch):
