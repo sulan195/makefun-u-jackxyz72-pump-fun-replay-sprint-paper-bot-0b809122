@@ -342,7 +342,83 @@ class BotTestCase(unittest.TestCase):
         # pyramid & entry, tetapi probe tidak dijaga — probe 0,02 SOL
         # masih bisa membeli saat drawdown sudah 37,5%. Sesudah perbaikan,
         # probe ikut diblokir.
+        # (peak diset SESUDAH batch pertama: _load_caps menginisialisasi
+        # peak dari modal hello pada batch pertama — Neon HIGH #1.)
+        b0 = batch(0, 1000, [])
+        self.assertEqual(self.step(b0), [])
         main._ENGINE.peak_equity = 16 * SOL  # equity 10 SOL -> DD 37,5%
+        b1 = batch(1, 63000, [
+            create_event(MINT_A, 62900, CREATOR_A),
+            trade_event(MINT_A, 62910, True, BUYER_1, 100_000_000, 31),
+            trade_event(MINT_A, 62920, True, BUYER_2, 100_000_000, 31),
+            trade_event(MINT_A, 62960, True, BUYER_3, 150_000_000, 32),
+            trade_event(MINT_A, 62970, True, BUYER_4, 150_000_000, 33),
+        ])
+        self.assertEqual(self.step(b1), [])
+
+    def test_peak_equity_uses_actual_capital(self):
+        # Neon HIGH #1: modal 5 SOL (bukan 10) — peak_equity harus 5 SOL;
+        # default 10 SOL membuat drawdown 50% di batch pertama dan
+        # circuit breaker mematikan bot secara permanen.
+        h = hello()
+        h["capital"] = {"lamports": str(5 * SOL)}
+        self.state = makefun_bot.BotState(h)
+        b0 = batch(0, 1060, [
+            create_event(MINT_A, 1000, CREATOR_A),
+            trade_event(MINT_A, 1010, True, BUYER_1, 100_000_000),
+            trade_event(MINT_A, 1020, True, BUYER_2, 100_000_000),
+        ], cash=5 * SOL)
+        self.assertEqual(self.step(b0), [])
+        b1 = batch(1, 1180, [
+            trade_event(MINT_A, 1100, True, BUYER_3, 150_000_000, 31),
+            trade_event(MINT_A, 1130, True, BUYER_4, 150_000_000, 32),
+            trade_event(MINT_A, 1170, True, BUYER_5, 100_000_000, 33),
+        ], cash=5 * SOL)
+        orders = self.step(b1)
+        self.assertEqual(len(orders), 1)
+        self.assertEqual(orders[0]["side"], "buy")
+
+    def test_exit_waits_for_pending_pyramid_buy(self):
+        # Neon HIGH #3: exit yang terpicu saat buy pyramid masih in-flight
+        # menunda sell satu batch agar sell menutup SELURUH posisi.
+        self.buy_and_fill()
+        b3 = batch(3, 1200, [trade_event(MINT_A, 1195, True, BUYER_3, 10_000_000, 36)],
+                   cash=10 * SOL - 50_000_000 - 105_000,
+                   positions=[{"mint": MINT_A, "token_amount": "1645833",
+                               "cost_lamports": "50000000"}])
+        orders = self.step(b3)
+        self.assertEqual(len(orders), 1)
+        self.assertEqual(orders[0]["side"], "buy")
+        wire = self.state.to_orders(orders)
+        self.state.record_orders(wire)
+        # Harga jatuh ke 25 (SL) selagi buy pyramid masih pending:
+        # tidak ada sell batch ini, tetapi force_exit sudah diset.
+        b4 = batch(4, 1210, [trade_event(MINT_A, 1205, False, BUYER_3, 10_000_000, 25)],
+                   cash=10 * SOL - 50_000_000 - 105_000,
+                   positions=[{"mint": MINT_A, "token_amount": "1645833",
+                               "cost_lamports": "50000000"}])
+        self.assertEqual(self.step(b4), [])
+        self.assertTrue(main._ENGINE.coins[MINT_A].force_exit)
+        # Fill pyramid tiba (50M -> ~1.388.888 token di harga 36):
+        # sell menutup SELURUH posisi (1.645.833 + 1.388.888 = 3.034.721).
+        b5 = batch(5, 1212, [],
+                   fills=[{"client_id": wire[0]["client_id"], "side": "buy",
+                           "mint": MINT_A, "quote_lamports": "50000000",
+                           "token_amount": "1388888", "status": "filled",
+                           "slot": 1212, "decided_slot": 1200,
+                           "fee_lamports": "0", "tx_fee_lamports": "105000",
+                           "reason": "fill"}],
+                   cash=10 * SOL - 100_000_000 - 210_000,
+                   positions=[{"mint": MINT_A, "token_amount": "3034721",
+                               "cost_lamports": "100000000"}])
+        orders5 = self.step(b5)
+        self.assertEqual(len(orders5), 1)
+        self.assertEqual(orders5[0]["side"], "sell")
+        self.assertEqual(orders5[0]["token_amount"], 3034721)
+
+    def test_probe_counts_buy_attempt(self):
+        # Neon MEDIUM #9b: buy probe ikut dihitung sebagai percobaan beli
+        # agar cooldown & batas percobaan berlaku bila ditolak.
         b0 = batch(0, 1000, [])
         self.assertEqual(self.step(b0), [])
         b1 = batch(1, 63000, [
@@ -352,7 +428,31 @@ class BotTestCase(unittest.TestCase):
             trade_event(MINT_A, 62960, True, BUYER_3, 150_000_000, 32),
             trade_event(MINT_A, 62970, True, BUYER_4, 150_000_000, 33),
         ])
-        self.assertEqual(self.step(b1), [])
+        orders = self.step(b1)
+        self.assertEqual(len(orders), 1)
+        self.assertEqual(orders[0]["side"], "buy")
+        coin = main._ENGINE.coins[MINT_A]
+        self.assertEqual(coin.buy_attempts, 1)
+        self.assertEqual(coin.last_buy_attempt_slot, 63000)
+
+    def test_probe_tiebreak_picks_smallest_mint(self):
+        # Neon LOW #10: dua kandidat berskor IDENTIK — probe memilih mint
+        # terkecil (sama seperti Prioritas 4), bukan yang terbesar.
+        b0 = batch(0, 1000, [])
+        self.assertEqual(self.step(b0), [])
+        events = []
+        for mint in (MINT_A, MINT_B):
+            events.append(create_event(mint, 62900, CREATOR_A))
+            events.append(trade_event(mint, 62910, True, BUYER_1, 100_000_000, 31))
+            events.append(trade_event(mint, 62920, True, BUYER_2, 100_000_000, 31))
+            events.append(trade_event(mint, 62960, True, BUYER_3, 150_000_000, 32))
+            events.append(trade_event(mint, 62970, True, BUYER_4, 150_000_000, 33))
+        b1 = batch(1, 63000, events)
+        orders = self.step(b1)
+        # Order pertama adalah probe (Prioritas 3) dan harus memilih MINT_A.
+        self.assertEqual(orders[0]["side"], "buy")
+        self.assertEqual(orders[0]["mint"], MINT_A)
+        self.assertEqual(orders[0]["quote_lamports"], 20_000_000)
 
     def test_no_duplicate_buy_while_pending(self):
         orders = self.accelerating_tape()

@@ -80,11 +80,11 @@ MAX_ENTRY_AGE_SLOTS: int = 5_600
 TAPE_WINDOW_SLOTS: int = 180
 MAX_IDLE_ENTRY_SLOTS: int = 45
 
-# Ambang kualitas tape untuk ENTRY. Net inflow >= 0,30 SOL menyaring spam
-# mikro (median koin hanya 12 trade); >= 3 pembeli berbeda non-kreator
+# Ambang kualitas tape untuk ENTRY. Net inflow >= 0,45 SOL menyaring spam
+# mikro (median koin hanya 12 trade); >= 4 pembeli berbeda non-kreator
 # mencegah ilusi wash-buy tunggal; harga >= 96% high jendela & >= 90% ATH
-# mencegah beli pantulan koin jatuh; maks 5,0x harga create (hanya 6,5%
-# koin mencapai >= 5x di src-calib; di atas itu jarak ke floor melebar).
+# mencegah beli pantulan koin jatuh; maks 2,5x harga create (di atas itu
+# jarak ke floor melebar).
 MIN_ENTRY_NET_INFLOW_LAMPORTS: int = 450_000_000  # 0,45 SOL
 MIN_DISTINCT_BUYERS: int = 4
 NEAR_HIGH_MIN_RATIO: float = 0.96
@@ -114,8 +114,6 @@ MAX_HOLD_SLOTS: int = 1_400
 # ~ 55 menit) agar target tuntas jauh sebelum penutupan jendela 24 jam.
 # Ukuran probe 0,02 SOL memastikan sisi beli maupun jual tetap >> 0,01 SOL.
 # Circuit breaker drawdown 35% menjaga jarak aman dari batas diskualifikasi 50%.
-EXPECTED_SESSION_SLOTS: int = 403_213
-GUARDRAIL_MIN_COINS: int = 20
 GUARDRAIL_TARGET_COINS: int = 22
 GUARDRAIL_PACE_HORIZON_SLOTS: int = 340_000
 PACE_SLOTS_PER_COIN: int = GUARDRAIL_PACE_HORIZON_SLOTS // GUARDRAIL_TARGET_COINS
@@ -173,7 +171,6 @@ class CoinState:
     avg_buy_price: float = 0.0
     highest_price: float = 0.0
     entry_slot: int = 0
-    last_buy_slot: int = 0
     last_buy_price: float = 0.0
     last_order_spot: float = 0.0
     last_buy_event_seq: int = 0
@@ -203,7 +200,6 @@ class TradingEngine:
         self.event_seq: int = 0
         self.error_count: int = 0
 
-        self.initial_capital: int = 10 * LAMPORTS_PER_SOL
         self.peak_equity: int = 10 * LAMPORTS_PER_SOL
         self.max_open_positions: int = DEFAULT_MAX_OPEN_POSITIONS
         self.max_orders_per_batch: int = DEFAULT_MAX_ORDERS_PER_BATCH
@@ -216,9 +212,9 @@ class TradingEngine:
         hello = state.hello
         capital = int(hello["capital"]["lamports"])
         if capital > 0:
-            self.initial_capital = capital
-            if capital > self.peak_equity:
-                self.peak_equity = capital
+            # Peak = modal AKTUAL (bukan default 10 SOL): modal < 10 SOL
+            # sebelumnya membuat drawdown 50% di batch pertama (Neon HIGH #1).
+            self.peak_equity = capital
         caps = hello["caps"]
         max_pos = int(caps["max_open_positions"])
         max_ord = int(caps["max_orders_per_batch"])
@@ -363,6 +359,9 @@ class TradingEngine:
         ekuitas mark-to-market untuk circuit breaker drawdown.
         """
         # Posisi yang baru tertutup -> pembukuan round-trip guardrail.
+        # fee_net dipakai est_sell di bawah (sebelumnya magic number 0.985,
+        # tidak konsisten dengan FEE_PER_SIDE_BPS — Neon LOW #11).
+        fee_net = (10_000 - FEE_PER_SIDE_BPS) / 10_000.0
         closed: list[str] = []
         for mint in self.held:
             holding = state.positions.get(mint)
@@ -376,7 +375,7 @@ class TradingEngine:
             curve = state.curves.get(mint)
             is_complete = coin.is_complete or (curve is not None and curve.complete)
             spot = self._spot_price(state, mint)
-            est_sell = (int(coin.open_tokens * spot * 0.985)
+            est_sell = (int(coin.open_tokens * spot * fee_net)
                         if spot > 0.0 else coin.open_cost)
             if (not is_complete and coin.qualified_buy
                     and est_sell >= MIN_ORDER_LAMPORTS):
@@ -390,7 +389,6 @@ class TradingEngine:
 
         # Sinkronisasi posisi aktif & hitung ekuitas mark-to-market.
         mark_value = 0
-        fee_net = (10_000 - FEE_PER_SIDE_BPS) / 10_000.0
         for mint, holding in state.positions.items():
             tokens = holding.token_amount
             cost = holding.cost_lamports
@@ -410,7 +408,6 @@ class TradingEngine:
                 coin.max_cost = cost
                 coin.qualified_buy = cost >= QUALIFYING_ROUND_TRIP_LAMPORTS
                 coin.entry_slot = current_slot
-                coin.last_buy_slot = current_slot
                 coin.avg_buy_price = (cost / tokens if cost > 0
                                       else (spot if spot > 0.0
                                             else coin.last_order_spot))
@@ -435,7 +432,6 @@ class TradingEngine:
                 fill_price = ((delta_cost * fee_net) / delta_tokens
                               if delta_cost > 0 and delta_tokens > 0 else spot)
                 coin.last_buy_price = max(coin.last_order_spot, fill_price)
-                coin.last_buy_slot = current_slot
                 if spot > coin.highest_price:
                     coin.highest_price = spot
             else:
@@ -483,7 +479,7 @@ class TradingEngine:
         # Trailing stop -10% dari harga tertinggi posisi.
         if coin.highest_price > 0.0 and spot <= coin.highest_price * TRAILING_STOP_RATIO:
             return True
-        # Stop-loss -15% vs harga rata-rata beli.
+        # Stop-loss -10% vs harga rata-rata beli.
         if coin.avg_buy_price > 0.0 and spot <= coin.avg_buy_price * STOP_LOSS_RATIO:
             return True
         return False
@@ -625,8 +621,11 @@ class TradingEngine:
             score = self._score_entry(coin, state, current_slot)
             if score is None:
                 continue
-            if best is None or score > best[0]:
-                best = (score, mint)
+            # Kunci urutan SAMA dengan Prioritas 4 (mint terkecil menang
+            # saat seri) — sebelumnya probe memilih mint TERBESAR (Neon LOW #10).
+            rank = (-score[0], -score[1], -score[2], score[3])
+            if best is None or rank < best[0]:
+                best = (rank, mint)
         if best is None:
             return None
         probe_mint = best[1]
@@ -686,6 +685,11 @@ class TradingEngine:
             spot = self._spot_price(state, mint)
             if self._should_exit(coin, spot, current_slot):
                 coin.force_exit = True
+                if mint in pending_buys:
+                    # Buy (pyramid) masih in-flight: tunda sell satu batch
+                    # agar sell menutup SELURUH posisi, bukan hanya token
+                    # yang sudah terisi (Neon HIGH #3).
+                    continue
                 if cash < tx_fee:
                     continue
                 orders.append({
@@ -763,6 +767,12 @@ class TradingEngine:
                     probe_coin.is_probe = True
                     probe_coin.last_order_spot = self._spot_price(state, probe_mint)
                     probe_coin.last_buy_event_seq = self.event_seq
+                    # Probe ikut dihitung sebagai percobaan beli agar
+                    # cooldown & batas percobaan berlaku bila ditolak
+                    # (Neon MEDIUM #9b — sebelumnya Priority 4 bisa langsung
+                    # membeli koin yang sama tanpa jeda).
+                    probe_coin.buy_attempts += 1
+                    probe_coin.last_buy_attempt_slot = current_slot
                     self.active_probe = probe_mint
                     self.probed[probe_mint] = current_slot
                     orders.append({
